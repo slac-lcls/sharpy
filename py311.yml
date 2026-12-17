@@ -213,8 +213,9 @@ dependencies:
   - nsight-compute=2022.3.0.22=0
   - nspr=4.35=h27087fc_0
   - nss=3.89=he45b914_0
+  - numba=0.60.0=py311h4bc866e_0
   - numpy=1.25.1=py311h64a7726_0
-  - numpy_groupies=0.9.22=pyhd8ed1ab_0
+  - numpy_groupies=0.11.3=pyhd8ed1ab_0
   - openjpeg=2.5.0=hfec8fc6_2
   #- openssl=3.2.0=hd590300_1
   - openssl
