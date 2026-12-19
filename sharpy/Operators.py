@@ -249,6 +249,27 @@ def ProxD_noise(x, y, tau=None, metric="amplitude", eps=eps, w=None):
 # ---------------------------------------------------------------------------
 _FUSED_PROXD = GPU and os.environ.get("SHARPY_FUSED_PROXD", "0") == "1"
 
+# ---------------------------------------------------------------------------
+# CPU scatter-add backend for Overlapc.  xp.bincount has no complex weights, so
+# the complex path costs TWO passes plus a temporary; numpy_groupies' numba
+# kernel does complex in one.  dtype= keeps the float64/complex128 accumulator,
+# which makes it bit-identical to the bincount pair (verified both ways).
+# The real dependency is NUMBA, not a numpy_groupies version: 0.9.22 (the
+# previous pin) takes dtype= and complex weights too, and is bitwise equal and
+# equally fast.  With numba absent the import below raises and the fallback
+# takes over, which is why this was inert before py311.yml listed numba at all.
+# py311.yml now pins numpy_groupies 0.11.3 and numba 0.60.0.  Kept opt-in.
+# ---------------------------------------------------------------------------
+_NPG_OVERLAP = (not GPU) and os.environ.get("SHARPY_NPG_OVERLAP", "0") == "1"
+
+if _NPG_OVERLAP:
+    try:
+        from numpy_groupies import aggregate_numba as _npg_nb
+    except Exception:
+        _npg_nb = None
+else:
+    _npg_nb = None
+
 if GPU:
     # Dependency-free: treat complex64 as interleaved float* (re,im), built-in
     # intrinsics only (rsqrtf/atomicAdd) + a hand-rolled shared-mem reduction.
@@ -714,8 +735,9 @@ def Splitc(img, mapid):
 
 def Overlapc(frames, Nx, Ny, mapid):  # check
     # overlap frames onto an image by scatter-add (adjoint of Splitc).
-    # Uses xp.bincount so it runs on BOTH numpy and cupy -- numpy_groupies
-    # is CPU-only and raises on cupy arrays. minlength=Nx*Ny zero-fills
+    # xp.bincount is the portable path, running on BOTH numpy and cupy;
+    # numpy_groupies is CPU-only (no cupy backend: flox#128) so its numba
+    # kernel is an opt-in CPU fast path. minlength=Nx*Ny zero-fills
     # pixels no frame covers, so partial-coverage (padded) geometries work.
     # mapid = mapidx + mapidy*Nx (row-stride Nx) => the image is [y, x] with
     # width Nx, i.e. shape (Ny, Nx); reshaping to (Nx, Ny) only happens to be
@@ -723,7 +745,15 @@ def Overlapc(frames, Nx, Ny, mapid):  # check
     time0 = timer()
     g = mapid.ravel()
     f = frames.ravel()
-    if xp.iscomplexobj(f):
+    if _npg_nb is not None:
+        # one pass for complex; dtype= pins the accumulator so the result is
+        # bit-identical to the bincount pair below, including the f32 inputs
+        # the harnesses use (bincount widens those to f64 anyway).
+        accum = _npg_nb.aggregate(
+            g, f, func="sum", size=Nx * Ny, fill_value=0,
+            dtype=xp.complex128 if xp.iscomplexobj(f) else xp.float64,
+        )
+    elif xp.iscomplexobj(f):
         accum = xp.bincount(g, weights=f.real, minlength=Nx * Ny) + 1j * xp.bincount(
             g, weights=f.imag, minlength=Nx * Ny
         )
@@ -2419,8 +2449,6 @@ def refine_illumination_pairwise(
 
     """
 
-    # eps_illum = None
-    global eps_illum
     img0 = img * 0 
     frames0 = frames * 0 
     nframes = frames.shape[0]
