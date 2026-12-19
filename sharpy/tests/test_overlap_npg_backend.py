@@ -15,10 +15,11 @@ instance the rest of the suite shares, and without depending on whatever
 SHARPY_NPG_OVERLAP happened to be set to when pytest started.
 
 Skipped where the backend cannot run: on GPU (numpy_groupies has no cupy
-backend, flox#128) and where numpy_groupies is missing or too old for the
-dtype= and complex support this relies on.  py311.yml pins 0.11.3; CI installs
-from requirements.txt, which does not include numpy_groupies, so this file
-skips there.
+backend, flox#128) and where the one-pass complex aggregate is unavailable.
+No version floor is asserted: 0.9.22, the pin this PR replaces, accepts dtype=
+and complex weights, is bitwise equal to the bincount path and is as fast as
+0.11.3 -- the dependency that actually gates the backend is numba, without
+which the import in Operators.py raises and the fallback takes over.
 """
 
 import importlib.util
@@ -38,8 +39,9 @@ if config.GPU:
         allow_module_level=True,
     )
 
-# Capability probe rather than a version string: 0.9.22 imports fine but has
-# neither dtype= nor complex weights, and that is what actually matters here.
+# Probe the operation, not a version: what matters is whether this install can
+# do a one-pass complex aggregate with a pinned accumulator.  0.9.22 can, so
+# this is a guard against a future or alternate build, not against the old pin.
 try:
     from numpy_groupies import aggregate_numba as _probe
 
@@ -51,9 +53,9 @@ try:
         fill_value=0,
         dtype=np.complex128,
     )
-except Exception as exc:  # ImportError, TypeError on an old version, ...
+except Exception as exc:  # missing numba, missing numpy_groupies, TypeError, ...
     pytest.skip(
-        f"numpy_groupies without complex/dtype= support: {exc!r}",
+        f"one-pass complex aggregate unavailable: {exc!r}",
         allow_module_level=True,
     )
 

@@ -254,8 +254,11 @@ _FUSED_PROXD = GPU and os.environ.get("SHARPY_FUSED_PROXD", "0") == "1"
 # the complex path costs TWO passes plus a temporary; numpy_groupies' numba
 # kernel does complex in one.  dtype= keeps the float64/complex128 accumulator,
 # which makes it bit-identical to the bincount pair (verified both ways).
-# Needs numpy_groupies 0.11.3+ for the dtype= and complex support this relies
-# on; py311.yml pins 0.11.3 and numba 0.60.0.  Kept opt-in for now.
+# The real dependency is NUMBA, not a numpy_groupies version: 0.9.22 (the
+# previous pin) takes dtype= and complex weights too, and is bitwise equal and
+# equally fast.  With numba absent the import below raises and the fallback
+# takes over, which is why this was inert before py311.yml listed numba at all.
+# py311.yml now pins numpy_groupies 0.11.3 and numba 0.60.0.  Kept opt-in.
 # ---------------------------------------------------------------------------
 _NPG_OVERLAP = (not GPU) and os.environ.get("SHARPY_NPG_OVERLAP", "0") == "1"
 
