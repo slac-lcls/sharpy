@@ -39,13 +39,33 @@ if config.GPU:
         allow_module_level=True,
     )
 
-# Probe the operation, not a version: what matters is whether this install can
-# do a one-pass complex aggregate with a pinned accumulator.  0.9.22 can, so
-# this is a guard against a future or alternate build, not against the old pin.
+# Only the IMPORT is a skip.  A missing module (no numpy_groupies, no numba) is
+# an environment the backend is not available in, and Operators.py falls back to
+# bincount there, so there is nothing to test.
+#
+# The aggregate CALL is deliberately not guarded, because that is the case
+# Operators.py does not handle: its guard covers the import alone, so an install
+# where numpy_groupies imports but the aggregate raises leaves _npg_nb non-None
+# and makes the first Overlapc call fail.  Skipping on that would keep CI green
+# over a broken backend, so it is a test failure instead (see
+# test_one_pass_complex_aggregate_is_available).
 try:
-    from numpy_groupies import aggregate_numba as _probe
+    from numpy_groupies import aggregate_numba as _npg_probe
+except ImportError as exc:
+    pytest.skip(
+        f"numpy-groupies numba backend not installed: {exc!r}",
+        allow_module_level=True,
+    )
 
-    _probe.aggregate(
+
+def test_one_pass_complex_aggregate_is_available():
+    """The operation the backend needs, probed directly rather than by version.
+
+    0.9.22 passes this too, so it is a guard against a future or alternate
+    build, not against the old pin.  Any failure here is why a dispatch test
+    below would fail, reported once instead of nineteen times.
+    """
+    got = _npg_probe.aggregate(
         np.array([0, 1, 1], dtype=np.int64),
         np.array([1 + 1j, 2 - 1j, 3 + 0j], dtype=np.complex64),
         func="sum",
@@ -53,11 +73,8 @@ try:
         fill_value=0,
         dtype=np.complex128,
     )
-except Exception as exc:  # missing numba, missing numpy_groupies, TypeError, ...
-    pytest.skip(
-        f"one-pass complex aggregate unavailable: {exc!r}",
-        allow_module_level=True,
-    )
+    assert got.dtype == np.complex128, "dtype= must pin the accumulator"
+    assert np.array_equal(got, np.array([1 + 1j, 5 - 1j], dtype=np.complex128))
 
 _OPERATORS_PATH = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "Operators.py"
