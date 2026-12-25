@@ -77,6 +77,7 @@ import multiprocessing as mp
 import matplotlib.pyplot as plt
 
 import math
+import threading
 
 try:
     from numba import njit as _njit, prange as _prange
@@ -368,7 +369,46 @@ if GPU:
     }
     """
     _diffnorm_kernel = cp.RawKernel(_diffnorm_src, "diffnorm_ssq")
-    _diffnorm_ssq = cp.zeros(1, dtype=cp.float64)     # persistent accumulator
+
+    # ONE accumulator per (device, stream, host thread), not one per module. The
+    # kernel does fill(0) then atomicAdd into these 8 bytes, so anything sharing a
+    # single buffer races: a second filler's fill(0) can land between the first's
+    # kernel and its read, and the first then returns a norm that is too small --
+    # a wrong number, not a crash.
+    #
+    # The host thread is in the key, not just the stream, for two reasons:
+    #   * cupy reports the per-thread default stream as the same sentinel pointer
+    #     in EVERY host thread (cudaStreamPerThread is the constant 0x2), so a
+    #     (device, stream) key collides across threads that are in fact running on
+    #     different physical streams;
+    #   * two threads legitimately submitting to one EXPLICIT stream can interleave
+    #     the fill/kernel/read enqueues, which a stream-only key cannot separate.
+    # Per-thread buffers fix both: the stream still orders the three operations
+    # FIFO, and each thread accumulates into its own 8 bytes.
+    #
+    # Nothing in Solvers.py launches a second stream or thread today, so the bug is
+    # latent, but the buffer is reachable from any caller. Keyed rather than
+    # allocated per call so the hot path still allocates nothing after a thread's
+    # first call on a stream (diffnorm_fused_test.py reports fused temp = 0.000 GB).
+    # A dead thread's 8 bytes are not reclaimed; at 8 B per (device, stream, thread)
+    # that is not worth a weak reference.
+    #
+    # NOT covered: a cudaGraph capturing this call bakes in the buffer address from
+    # its capture stream, so replaying that graph on another stream would share the
+    # scratch again. No captured region calls _diffnorm today (the graph sites are
+    # the eigensolver in this file and graph_timing.py, neither of which touches
+    # it), and this key cannot defend against it -- capture-time addresses are
+    # fixed by construction. Give a captured region its own scratch.
+    _diffnorm_ssq_cache = {}
+
+    def _diffnorm_ssq_for_stream():
+        key = (cp.cuda.Device().id, cp.cuda.get_current_stream().ptr,
+               threading.get_ident())
+        buf = _diffnorm_ssq_cache.get(key)
+        if buf is None:
+            buf = cp.zeros(1, dtype=cp.float64)
+            _diffnorm_ssq_cache[key] = buf
+        return buf
 
 
 def _proxd_resid_apply(frames, frames_data, compute_residuals, weights=None):
@@ -463,9 +503,10 @@ def _diffnorm(a, b):
         # 1024-block cap (not proxd_resid's 65535): a pure reduction wants few
         # fat grid-stride blocks -- one atomicAdd per block, not per tile.
         blocks = min(1024, (n2 + threads - 1) // threads)
-        _diffnorm_ssq.fill(0)
-        _diffnorm_kernel((blocks,), (threads,), (a, b, _diffnorm_ssq, np.int64(n2)))
-        return xp.sqrt(_diffnorm_ssq[0])
+        g_ssq = _diffnorm_ssq_for_stream()    # per (device, stream), never shared
+        g_ssq.fill(0)
+        _diffnorm_kernel((blocks,), (threads,), (a, b, g_ssq, np.int64(n2)))
+        return xp.sqrt(g_ssq[0])
     return xp.linalg.norm(a - b)
 
 
@@ -2419,8 +2460,6 @@ def refine_illumination_pairwise(
 
     """
 
-    # eps_illum = None
-    global eps_illum
     img0 = img * 0 
     frames0 = frames * 0 
     nframes = frames.shape[0]

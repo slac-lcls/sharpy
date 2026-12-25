@@ -11,7 +11,15 @@
 #    include <cub/block/block_reduce.cuh>
 #  endif
 #else
-#  include <cupy/cub/cub/block/block_reduce.cuh>
+// No __has_include: cannot probe, so pick the one path that is not tied to a cupy
+// layout. This used to hard-code <cupy/cub/...>, i.e. the pre-13 bundled location --
+// the single choice the comment above says breaks the others, and the one that is
+// absent on exactly the cupy this block was written to support.
+// WARNING, UNVERIFIED: NVRTC at --std=c++17 always defines __has_include, and NVRTC is the
+// only compiler that ever builds this file (it is loaded as a RawKernel source
+// string), so this branch is unreachable in every path we can test. Changed for
+// consistency with the probe's own last resort, not because it was measured.
+#  include <cub/block/block_reduce.cuh>
 #endif
 
 /*
