@@ -2460,8 +2460,6 @@ def refine_illumination_pairwise(
 
     """
 
-    # eps_illum = None
-    global eps_illum
     img0 = img * 0 
     frames0 = frames * 0 
     nframes = frames.shape[0]
