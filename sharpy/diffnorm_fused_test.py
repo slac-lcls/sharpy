@@ -96,9 +96,31 @@ def validate(n):
                     float(xp.linalg.norm(av - bv))) <= 1e-6 * ref
     else:
         ok_nc = True
+    # SHAPE: the kernel indexes both operands with one flat counter over 2*a.size
+    # floats, so an unequal b would be read past its end. The a.shape == b.shape
+    # guard is what prevents that and nothing above exercises it, although the
+    # comment above claims shape coverage.
+    #
+    # The operand has to be chosen carefully. A broadcastable mismatch -- (2,n)
+    # against (n,) -- CANNOT witness the guard: subtracting b from each row is
+    # exactly what a flat tiled read of b computes, so the right answer comes out
+    # either way. Non-broadcastable shapes are the case with an observable
+    # difference: the fallback raises, while a kernel reached with mismatched
+    # buffers would return a number. So the assertion is on the routing, not on a
+    # value.
+    if a.ndim == 1 and n > 4:
+        try:
+            got = float(O._diffnorm(a, b[:-2]))
+            ok_shape = False          # returned a value: the guard let it through
+            print(f"    shape guard LEAKED: _diffnorm((n,), (n-2,)) -> {got!r}")
+        except ValueError:
+            ok_shape = True           # xp refused to broadcast, as it should
+    else:
+        ok_shape = True
     print(f"  validate n={n:>10,}: flag-off==plain={ok_off}  "
-          f"c128-fallback={c128}  noncontig-fallback={ok_nc}")
-    return ok and ok_off and c128 and ok_nc
+          f"c128-fallback={c128}  noncontig-fallback={ok_nc}  "
+          f"shape-fallback={ok_shape}")
+    return ok and ok_off and c128 and ok_nc and ok_shape
 
 
 def time_events(fn, iters=ITERS, warmup=30):

@@ -368,7 +368,24 @@ if GPU:
     }
     """
     _diffnorm_kernel = cp.RawKernel(_diffnorm_src, "diffnorm_ssq")
-    _diffnorm_ssq = cp.zeros(1, dtype=cp.float64)     # persistent accumulator
+
+    # ONE accumulator per (device, stream), not one per module. The kernel does
+    # fill(0) then atomicAdd into these 8 bytes, so two streams sharing a single
+    # buffer race: stream B's fill(0) can land between stream A's kernel and A's
+    # read, and A then returns a norm that is too small -- a wrong number, not a
+    # crash. Nothing in Solvers.py launches a second stream today, so the bug is
+    # latent, but the buffer is reachable from any caller. Keyed rather than
+    # allocated per call so the hot path still allocates nothing after a stream's
+    # first call (diffnorm_fused_test.py reports fused temp = 0.000 GB).
+    _diffnorm_ssq_cache = {}
+
+    def _diffnorm_ssq_for_stream():
+        key = (cp.cuda.Device().id, cp.cuda.get_current_stream().ptr)
+        buf = _diffnorm_ssq_cache.get(key)
+        if buf is None:
+            buf = cp.zeros(1, dtype=cp.float64)
+            _diffnorm_ssq_cache[key] = buf
+        return buf
 
 
 def _proxd_resid_apply(frames, frames_data, compute_residuals, weights=None):
@@ -463,9 +480,10 @@ def _diffnorm(a, b):
         # 1024-block cap (not proxd_resid's 65535): a pure reduction wants few
         # fat grid-stride blocks -- one atomicAdd per block, not per tile.
         blocks = min(1024, (n2 + threads - 1) // threads)
-        _diffnorm_ssq.fill(0)
-        _diffnorm_kernel((blocks,), (threads,), (a, b, _diffnorm_ssq, np.int64(n2)))
-        return xp.sqrt(_diffnorm_ssq[0])
+        g_ssq = _diffnorm_ssq_for_stream()    # per (device, stream), never shared
+        g_ssq.fill(0)
+        _diffnorm_kernel((blocks,), (threads,), (a, b, g_ssq, np.int64(n2)))
+        return xp.sqrt(g_ssq[0])
     return xp.linalg.norm(a - b)
 
 
