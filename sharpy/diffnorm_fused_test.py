@@ -123,6 +123,74 @@ def validate(n):
     return ok and ok_off and c128 and ok_nc and ok_shape
 
 
+def validate_accumulator_isolation():
+    """The eps_S accumulator cache must be KEYED, not shared.
+
+    Revert _diffnorm_ssq_for_stream to one global buffer and every check above
+    still passes -- an invariant with no test, which is the same defect the shape
+    check above was added for. GPU only: on CPU _diffnorm never reaches the
+    accumulator at all, so this would pass without testing anything.
+
+    Buffers are identified by device pointer. Every buffer is held for the
+    duration, so two live allocations cannot share an address.
+    """
+    if not GPU:
+        print("  accumulator isolation: SKIPPED on CPU (the accumulator is "
+              "never reached, so a pass here would be worth nothing)")
+        return True
+    import threading
+
+    import cupy as cp
+
+    ptr = lambda buf: int(buf.data.ptr)            # noqa: E731
+
+    base = cp.cuda.get_current_stream()
+    b0 = O._diffnorm_ssq_for_stream()
+    b1 = O._diffnorm_ssq_for_stream()
+    same_stream_stable = ptr(b0) == ptr(b1)        # cached, not reallocated
+
+    s2 = cp.cuda.Stream(non_blocking=True)
+    with s2:
+        b2 = O._diffnorm_ssq_for_stream()
+    other_stream_isolated = ptr(b2) != ptr(b0)
+
+    # A second host thread on the SAME stream: cupy reports the per-thread default
+    # stream as one sentinel pointer in every thread, so a (device, stream) key
+    # collides here while the threads run on different physical streams.
+    seen = {}
+
+    def _in_thread():
+        seen["ptr"] = ptr(O._diffnorm_ssq_for_stream())
+
+    t = threading.Thread(target=_in_thread)
+    t.start()
+    t.join()
+    other_thread_isolated = seen.get("ptr") is not None and seen["ptr"] != ptr(b0)
+
+    # and the value still has to be right when computed off the default stream
+    a, b = make(1_000_000, seed=3)
+    ref = _f64_ref(a, b)
+    with s2:
+        v = float(O._diffnorm(a, b))
+    s2.synchronize()
+    value_ok = abs(v - ref) / ref <= 1e-5
+
+    ok = (same_stream_stable and other_stream_isolated
+          and other_thread_isolated and value_ok)
+    print(f"  accumulator isolation: same-stream-cached={same_stream_stable}  "
+          f"other-stream-distinct={other_stream_isolated}  "
+          f"other-thread-distinct={other_thread_isolated}  "
+          f"off-stream-value-ok={value_ok}  ok={ok}")
+    if not ok:
+        print(f"    ptrs: base={ptr(b0):#x} repeat={ptr(b1):#x} "
+              f"stream2={ptr(b2):#x} thread2={seen.get('ptr')}  "
+              f"off-stream {v!r} vs ref {ref!r}")
+    del a, b
+    cp.get_default_memory_pool().free_all_blocks()
+    assert base is cp.cuda.get_current_stream(), "left the current stream changed"
+    return ok
+
+
 def time_events(fn, iters=ITERS, warmup=30):
     for _ in range(warmup):
         fn()
@@ -173,6 +241,7 @@ if __name__ == "__main__":
         print("device:", cp.cuda.runtime.getDeviceProperties(0)["name"].decode())
     print(f"GPU={GPU}  REPS={REPS}  ITERS={ITERS}")
     ok = validate(20_000) and validate(10_000_000)
+    ok = validate_accumulator_isolation() and ok
     if not GPU:
         print("CPU: _diffnorm falls back to xp.linalg.norm. Run on the A100 for the A/B.")
         sys.exit(0 if ok else 1)
