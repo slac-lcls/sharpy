@@ -843,9 +843,18 @@ def Gramiam_calc_cuda(frames,plan,illumination,normalization,frames_norm,timers=
                 f"fetch-normalization canvas mismatch: normalization{tuple(normalization.shape)} vs "
                 f"plan can_hw=({canH_chk}, {canW_chk}). ax0/ay0 are absolute origins into the canvas "
                 "the plan was built for -- under MPI, pass the global canvas or rebuild the plan.")
-        col = plan["col"].astype(int); row = plan["row"].astype(int)
+        # copy=False: the plan already stores these as int64 (built int32, cast in Gramiam_plan),
+        # so the old astype(int) allocated and copied two index buffers on every call to perform a
+        # dtype no-op. The cast itself stays, for a plan built elsewhere with a narrower dtype; it
+        # just no longer copies when it has nothing to do.
+        col = plan["col"].astype(int, copy=False); row = plan["row"].astype(int, copy=False)
         nnz = int(col.size)
-        value = xp.zeros((nnz, 1), dtype=xp.complex64)
+        # empty, not zeros: dotp_fetch runs one block per nnz and thread 0 of each writes
+        # value[ii] unconditionally (`value[ii] = Sum1/(dd1*dd2)`), so every element is assigned
+        # and the memset is dead work. Deliberately NOT cached across calls on the plan: a scratch
+        # buffer shared by two streams or two host threads is the eps_S accumulator bug fixed on
+        # main (PR #24), and this one is an output, so it stays per-call.
+        value = xp.empty((nnz, 1), dtype=xp.complex64)
         fh, fw = int(frames.shape[1]), int(frames.shape[2])
         canH, canW = plan["can_hw"]
         cp.RawKernel(zQQz_raw_kernel, "dotp_fetch", jitify=True, options=("--std=c++17",))(
@@ -911,9 +920,13 @@ def Gramiam_plan(translations_x, translations_y, nframes, nx, ny, Nx, Ny, bw=0, 
 
     fetch : bool, default False
         Opt in to the fetch-normalization Gramian path (dotp_fetch), which reads nu directly from
-        the object-sized (Ny, Nx) canvas instead of a frame-sized Splitc stack -- bit-exact, ~0.9x
-        kernel time, and it never materialises the ~overlap-factor redundant stack (0.5 GB at
-        4096x128^2). Requires that the `normalization` later handed to Gramiam_calc_cuda be that
+        the object-sized (Ny, Nx) canvas instead of a frame-sized Splitc stack. Bit-exact, and it
+        never materialises the ~overlap-factor redundant stack (537 MB -> 19 MB at 4096x128^2, 28x).
+        This is a memory-for-time trade, NOT a speedup: measured on H200 the kernel is ~1.2x SLOWER
+        (0.57 -> 0.68 ms at 1024x128^2, 3.74 -> 4.55 ms at 4096x128^2). A ~0.9x figure taken on other
+        hardware stood here and contradicted the measurement block in Gramiam_calc_cuda, which is the
+        authority. Re-time before quoting either number.
+        Requires that the `normalization` later handed to Gramiam_calc_cuda be that
         same 2-D canvas; Gramiam_calc_cuda raises if it is not. Default False so existing callers
         -- notably the MPI path, which passes a 2-D `norm_reg` -- keep the stack path until the
         distributed canvas/origin question is settled deliberately.
